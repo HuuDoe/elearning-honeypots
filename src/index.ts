@@ -152,10 +152,8 @@ const ERR_FORBIDDEN = "Không có quyền truy cập";
 
 const CONFIDENCE_SCORES: Record<Confidence, number> = { low: 1, medium: 2, high: 3, critical: 5 };
 
-const DEFENSE_TTL = 3600; // 1 hour
 const ALERT_TTL = 86400 * 7; // 7 days
 const TARPIT_MS = 3000;
-const ALERT_THROTTLE_MS = 10 * 60 * 1000; // one external alert per IP per 10 minutes
 
 // ============================================================================
 //  3. SEED DATA (deterministic)
@@ -1725,68 +1723,14 @@ function parseDefenseMode(v: string | undefined): DefenseMode {
   return v === "alert" || v === "block" || v === "tarpit" ? v : "off";
 }
 
-function decideAction(s: DefenseState, confidence: Confidence, mode: DefenseMode): Action {
-  if (mode === "off") return "log";
-  let action: Action;
-  if (s.score >= 10 || s.hits >= 5) action = "tarpit";
-  else if (s.score >= 5 || s.hits >= 3 || confidence === "critical") action = "block";
-  else if (confidence === "high") action = "alert"; // "critical" already returned "block" above
-  else action = "log";
-  // Never escalate past what DEFENSE_MODE allows.
-  if (action === "tarpit" && mode !== "tarpit") action = mode === "block" ? "block" : "alert";
-  if (action === "block" && mode === "alert") action = "alert";
-  return action;
-}
-
 async function getDefense(env: Env, ip: string): Promise<DefenseState | null> {
   try {
     return await env.TRAP_LOGS.get<DefenseState>(`defense:${ip}`, "json");
   } catch {
-    return null; // KV hiccup: fail open — this only gates decoy content, not a real asset.
+    return null;
   }
 }
 
-/** Apply one trap hit to the IP's state. KV is eventually consistent, so counts can lag under bursts. */
-async function applyTrapHit(
-  env: Env, ip: string, trap: Trap, now: string, mode: DefenseMode,
-): Promise<{ state: DefenseState; action: Action; shouldNotify: boolean; suppressedSinceLastAlert: number }> {
-  const existing = ip === "unknown" ? null : await getDefense(env, ip);
-  const s: DefenseState = existing ?? {
-    hits: 0, score: 0, first_seen: now, last_seen: now, trap_ids: [], blocked: false, tarpit: false,
-  };
-  s.hits += 1;
-  s.score += CONFIDENCE_SCORES[trap.confidence];
-  s.last_seen = now;
-  if (!s.trap_ids.includes(trap.id)) s.trap_ids.push(trap.id);
-
-  const action = decideAction(s, trap.confidence, mode);
-  s.blocked = action === "block" || action === "tarpit";
-  s.tarpit = action === "tarpit";
-
-  let shouldNotify = false;
-  let suppressedSinceLastAlert = 0;
-  if (action !== "log") {
-    const nowMs = Date.parse(now);
-    const lastMs = s.last_alert_at ? Date.parse(s.last_alert_at) : NaN;
-    shouldNotify = Number.isNaN(lastMs) || nowMs - lastMs >= ALERT_THROTTLE_MS;
-    if (shouldNotify) {
-      suppressedSinceLastAlert = s.suppressed_alerts ?? 0;
-      s.last_alert_at = now;
-      s.suppressed_alerts = 0;
-    } else {
-      s.suppressed_alerts = (s.suppressed_alerts ?? 0) + 1;
-    }
-  }
-
-  if (ip !== "unknown") {
-    try {
-      await env.TRAP_LOGS.put(`defense:${ip}`, JSON.stringify(s), { expirationTtl: DEFENSE_TTL });
-    } catch (e) {
-      console.error("KV defense put failed:", e instanceof Error ? e.message : "error");
-    }
-  }
-  return { state: s, action, shouldNotify, suppressedSinceLastAlert };
-}
 
 const SLACK_COLORS: Record<Action, string> = { log: "#36a64f", alert: "#daa520", block: "#ff6600", tarpit: "#cc0000" };
 const DISCORD_COLORS: Record<Action, number> = { log: 0x36a64f, alert: 0xdaa520, block: 0xff6600, tarpit: 0xcc0000 };
@@ -2080,20 +2024,9 @@ function sendAlert(
 
 /** Everything that happens after a trap hit. Runs inside ctx.waitUntil — never blocks the response. */
 async function recordTrapHit(
-  env: Env, info: RequestInfo, trap: Trap, planted: boolean, bodyPreview: string | undefined, mode: DefenseMode,
+  env: Env, info: RequestInfo, trap: Trap, planted: boolean, bodyPreview: string | undefined, _mode: DefenseMode,
 ): Promise<void> {
-  let state: DefenseState = {
-    hits: 1, score: CONFIDENCE_SCORES[trap.confidence], first_seen: info.ts, last_seen: info.ts,
-    trap_ids: [trap.id], blocked: false, tarpit: false,
-  };
-  let action: Action = "log";
-  let shouldNotify = false;
-  let suppressedSinceLastAlert = 0;
-  try {
-    ({ state, action, shouldNotify, suppressedSinceLastAlert } = await applyTrapHit(env, info.ip, trap, info.ts, mode));
-  } catch (e) {
-    console.error("defense update failed:", e instanceof Error ? e.name : "error");
-  }
+  const action: Action = "alert";
 
   let refererPath: string | undefined;
   try {
@@ -2107,23 +2040,24 @@ async function recordTrapHit(
     trap_type: trap.type,
     trap_confidence: trap.confidence,
     action,
-    hits: state.hits,
-    score: state.score,
+    hits: 1,
+    score: CONFIDENCE_SCORES[trap.confidence],
     planted_key_used: planted,
     body_preview: bodyPreview,
     referer_path: refererPath,
   };
 
   console.log(JSON.stringify({ _stream: "trap", ...hit }));
+  const state: DefenseState = {
+    hits: 1, score: hit.score, first_seen: info.ts, last_seen: info.ts,
+    trap_ids: [trap.id], blocked: false, tarpit: false,
+  };
   const tasks: Promise<unknown>[] = [
     forwardSplunk(env, hit, "artexpot:trap", info.ts),
-  ];
-  if (action !== "log" && shouldNotify) {
-    tasks.push(sendAlert(env, info.ip, trap, action, state, {
+    sendAlert(env, info.ip, trap, action, state, {
       method: info.method, path: info.path, ua: info.ua, asn: info.asn, country: info.country, ja3: info.ja3,
-      suppressed_alerts: suppressedSinceLastAlert,
-    }, info.host));
-  }
+    }, info.host),
+  ];
   await Promise.all(tasks.map(safely));
 }
 

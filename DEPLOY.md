@@ -10,8 +10,7 @@ The Worker is a deception and detection layer for selected attacker-facing paths
 Phase 1 scope:
 
 - serve fake/deceptive content only on explicitly routed trap paths;
-- write trap telemetry to Cloudflare KV;
-- send throttled alert webhooks to the separate VPS dashboard/ingest service;
+- send every trap hit as an alert webhook to the separate VPS dashboard/ingest service;
 - provide SOC with high-confidence signals for confirmation and deduplication.
 
 Phase 1 non-goals:
@@ -53,10 +52,9 @@ Flow:
 attacker/scanner
   -> one explicit trap route on elearning.ssi.com.vn
   -> Cloudflare Worker
-  -> fake trap response
-  -> KV trap/alert records
-  -> HTTPS webhook to VPS ingest endpoint
-  -> VPS dashboard for SOC confirmation/dedup
+  -> fake trap response (returned to attacker)
+  -> HTTPS webhook to VPS ingest endpoint (fire-and-forget)
+  -> VPS dashboard for SOC confirmation/dedup/throttling
 ```
 
 The legacy `/dashboard`, `/api/alerts`, and `/webhook/ingest` handlers remain available only on the non-eLearning/default worker hostname for lab use. They are deliberately not served by the `elearning.ssi.com.vn` branch as defense in depth.
@@ -151,9 +149,7 @@ Phase 2 proxying is out of scope until separately approved.
 
 ### Throttling/deduplication
 
-The Worker sends at most one external alert per source IP per 10 minutes. Per-hit trap records are still written to KV, so throttling does not remove forensic evidence.
-
-The throttled alert includes cumulative hit count, score, trap IDs, and `suppressed_alerts` in the generic webhook payload.
+The Worker sends every trap hit to the VPS webhook. Throttling and deduplication are handled by the VPS dashboard, not the Worker. This eliminates all KV writes from the production path.
 
 ### Webhook authentication
 
@@ -195,19 +191,13 @@ Minimum requirements for the external receiver/dashboard host:
 - dashboard is behind VPN, reverse-proxy auth, Cloudflare Access, or equivalent;
 - only the webhook ingress path needs to be network-reachable;
 - retention/deletion of alert data must match the DPO/compliance decision;
-- monitor VPS availability, because a dead VPS means missing external alerts while Worker/KV collection continues.
+- monitor VPS availability, because a dead VPS means missing alerts (the Worker does not store data locally).
 
-## 8. KV write behavior
+## 8. KV usage
 
-Each trap hit writes:
+The production eLearning path performs **zero KV reads and zero KV writes**. All trap hit data and alerts are sent to the VPS webhook. Structured logs are emitted via `console.log` (available through `wrangler tail` and Logpush).
 
-1. updated `defense:<ip>` state;
-2. immutable `trap:<timestamp>:<ip>:<trap-id>` record;
-3. occasional throttled `alert:<timestamp>:<ip>:<trap-id>` record.
-
-Trap hits no longer also write duplicate raw `log:` records. Raw request logs are still used for non-trap Worker traffic, which should be rare or nonexistent in production because of the route boundary.
-
-If the account is on the Workers Free plan, verify the daily KV write limit before go-live. Heavy scans can still consume quota.
+KV (`TRAP_LOGS`) is still required in `wrangler.toml` because the lab/default-host code path uses it. The production eLearning routes never touch it, so KV quota is not a concern for go-live.
 
 ## 9. Deployment steps
 
