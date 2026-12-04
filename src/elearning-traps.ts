@@ -503,6 +503,45 @@ const EL_SITEMAP_XML =
   EL_SITEMAP_PATHS.map((u) => `  <url><loc>https://elearning.ssi.com.vn${u}</loc></url>`).join("\n") +
   "\n</urlset>";
 
+
+// Phase-1 local lures for the supply-chain breadcrumb. They deliberately do not
+// serve an SDK artifact; Phase 2 may proxy these paths to the approved VPS instead.
+function elPypi(p: string): Response {
+  if (p === "/simple") {
+    return elHtml(
+      '<!DOCTYPE html><html><head><title>Simple index</title></head><body>' +
+        '<a href="/simple/ssi-elearning-scorm-sdk/">ssi-elearning-scorm-sdk</a><br>' +
+        "</body></html>",
+    );
+  }
+  if (p === "/simple/ssi-elearning-scorm-sdk") {
+    return elHtml(
+      '<!DOCTYPE html><html><head><title>Links for ssi-elearning-scorm-sdk</title></head><body>' +
+        "<h1>Links for ssi-elearning-scorm-sdk</h1>" +
+        '<a href="/simple/ssi-elearning-scorm-sdk/ssi_elearning_scorm_sdk-1.2.0.tar.gz" data-requires-python="&gt;=3.10">ssi_elearning_scorm_sdk-1.2.0.tar.gz</a><br>' +
+        "</body></html>",
+    );
+  }
+  if (p.endsWith(".tar.gz") || p.endsWith(".whl") || p.endsWith(".zip")) {
+    return elText(403, "Access denied\n");
+  }
+  return elText(404, "Not Found\n");
+}
+
+function elScormValidate(req: Request): Response {
+  if (req.method !== "POST") {
+    return elJson(405, { error: "MethodNotAllowed", message: "Use POST" });
+  }
+  if (!req.headers.get("x-scorm-signature") || !req.headers.get("x-scorm-timestamp")) {
+    return elJson(403, {
+      error: "SignatureRequired",
+      message: "X-SCORM-Signature and X-SCORM-Timestamp headers are required",
+      documentation: "Use ssi-elearning-scorm-sdk for request signing",
+    });
+  }
+  return elJson(403, { error: "InvalidSignature", message: "SCORM signature validation failed" });
+}
+
 // ============================================================================
 //  Trap table (same shape as TRAPS in index.ts; ids/types/confidence mirror the Python _traps dict)
 // ============================================================================
@@ -595,12 +634,22 @@ export const EL_TRAPS: Trap[] = [
     match: (_m, p) => p.startsWith("/docs/internal"),
     handle: (_req, p) => elInternalDocs(p),
   },
+  {
+    id: "EL-pypi", type: "supply_chain_index", confidence: "high",
+    match: (_m, p) => p === "/simple" || p.startsWith("/simple/"),
+    handle: (_req, p) => elPypi(p),
+  },
+  {
+    id: "EL-scorm-validate", type: "signature_gate", confidence: "critical",
+    match: (_m, p) => p === "/api/v1/scorm/validate",
+    handle: (req) => elScormValidate(req),
+  },
 ];
 
 /**
  * Paths the Worker must forward to the VPS (hackback chain) instead of answering locally.
  * Trailing "/*" = prefix match; "/simple" itself also counts. No proxy logic lives here.
- * (The Python proxy records /simple/* hits under trap id "EL-git" / medium.)
+ * Phase 1 answers these paths locally with EL-pypi / EL-scorm-validate. Phase 2 may proxy them.
  */
 export const HACKBACK_PROXY_PATHS: readonly string[] = ["/simple", "/simple/*", "/api/v1/scorm/validate"];
 
@@ -608,18 +657,9 @@ export const HACKBACK_PROXY_PATHS: readonly string[] = ["/simple", "/simple/*", 
 //  Entry points
 // ============================================================================
 
-function decodePath(path: string): string {
-  try {
-    return decodeURIComponent(path);
-  } catch {
-    return path; // malformed percent-encoding: match on the raw path
-  }
-}
-
 /** Lookup helper so the caller can log the trap id/type/confidence of a matching request. */
 export function findElearningTrap(method: string, path: string): Trap | null {
-  const p = decodePath(path);
-  return EL_TRAPS.find((t) => t.match(method, p)) ?? null;
+  return EL_TRAPS.find((t) => t.match(method, path)) ?? null;
 }
 
 /**
@@ -628,7 +668,7 @@ export function findElearningTrap(method: string, path: string): Trap | null {
  * Fails closed: an exception inside a handler yields a generic 403, never a stack trace.
  */
 export function handleElearningTrap(path: string, request: Request, _env: Env): Response | null {
-  const p = decodePath(path);
+  const p = path;
   try {
     if (p === "/robots.txt") return elText(200, EL_ROBOTS_TXT);
     if (p === "/sitemap.xml") return elText(200, EL_SITEMAP_XML, "application/xml; charset=utf-8");

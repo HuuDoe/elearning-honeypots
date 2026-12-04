@@ -34,6 +34,7 @@ export interface Env {
   SPLUNK_HEC_TOKEN?: string;
   ALERT_WEBHOOK_URL?: string;
   ALERT_WEBHOOK_TYPE?: string; // "slack" | "discord" | "generic"
+  ALERT_WEBHOOK_TOKEN?: string; // secret: Bearer token for the external alert webhook receiver (recommended for VPS ingest)
   INGEST_TOKEN?: string; // secret: Bearer token required by POST /webhook/ingest (unset = endpoint disabled)
   DASHBOARD_TOKEN?: string; // secret: Bearer token required by GET /api/alerts (unset = endpoint disabled)
   DEFENSE_MODE?: string; // "off" | "alert" | "block" | "tarpit"
@@ -55,6 +56,8 @@ interface DefenseState {
   trap_ids: string[];
   blocked: boolean;
   tarpit: boolean;
+  last_alert_at?: string;
+  suppressed_alerts?: number;
 }
 
 interface RequestInfo {
@@ -154,6 +157,7 @@ const LOG_TTL = 86400 * 7; // 7 days
 const TRAP_TTL = 86400 * 30; // 30 days
 const ALERT_TTL = 86400 * 7; // 7 days
 const TARPIT_MS = 3000;
+const ALERT_THROTTLE_MS = 10 * 60 * 1000; // one external alert per IP per 10 minutes
 
 // ============================================================================
 //  3. SEED DATA (deterministic)
@@ -1754,7 +1758,7 @@ async function getDefense(env: Env, ip: string): Promise<DefenseState | null> {
 /** Apply one trap hit to the IP's state. KV is eventually consistent, so counts can lag under bursts. */
 async function applyTrapHit(
   env: Env, ip: string, trap: Trap, now: string, mode: DefenseMode,
-): Promise<{ state: DefenseState; action: Action }> {
+): Promise<{ state: DefenseState; action: Action; shouldNotify: boolean; suppressedSinceLastAlert: number }> {
   const existing = ip === "unknown" ? null : await getDefense(env, ip);
   const s: DefenseState = existing ?? {
     hits: 0, score: 0, first_seen: now, last_seen: now, trap_ids: [], blocked: false, tarpit: false,
@@ -1768,6 +1772,21 @@ async function applyTrapHit(
   s.blocked = action === "block" || action === "tarpit";
   s.tarpit = action === "tarpit";
 
+  let shouldNotify = false;
+  let suppressedSinceLastAlert = 0;
+  if (action !== "log") {
+    const nowMs = Date.parse(now);
+    const lastMs = s.last_alert_at ? Date.parse(s.last_alert_at) : NaN;
+    shouldNotify = Number.isNaN(lastMs) || nowMs - lastMs >= ALERT_THROTTLE_MS;
+    if (shouldNotify) {
+      suppressedSinceLastAlert = s.suppressed_alerts ?? 0;
+      s.last_alert_at = now;
+      s.suppressed_alerts = 0;
+    } else {
+      s.suppressed_alerts = (s.suppressed_alerts ?? 0) + 1;
+    }
+  }
+
   if (ip !== "unknown") {
     try {
       await env.TRAP_LOGS.put(`defense:${ip}`, JSON.stringify(s), { expirationTtl: DEFENSE_TTL });
@@ -1775,7 +1794,7 @@ async function applyTrapHit(
       console.error("KV defense put failed:", e instanceof Error ? e.message : "error");
     }
   }
-  return { state: s, action };
+  return { state: s, action, shouldNotify, suppressedSinceLastAlert };
 }
 
 const SLACK_COLORS: Record<Action, string> = { log: "#36a64f", alert: "#daa520", block: "#ff6600", tarpit: "#cc0000" };
@@ -2042,22 +2061,34 @@ function sendAlert(
   env: Env, ip: string, trap: Trap, action: Action, s: DefenseState, extra: Record<string, unknown>,
   selfHost: string,
 ): Promise<unknown> {
-  if (!env.ALERT_WEBHOOK_URL) {
-    // No external webhook: write straight to KV (what /webhook/ingest would do) — no self-fetch.
-    const rec = normalizeAlert(buildAlertPayload("generic", ip, trap, action, s, extra), s.last_seen);
-    return rec ? storeAlert(env, rec) : Promise.resolve();
-  }
-  const payload = buildAlertPayload(env.ALERT_WEBHOOK_TYPE ?? "slack", ip, trap, action, s, extra);
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
-  // Attach the ingest token only when the webhook points back at this Worker — never to Slack etc.
-  try {
-    if (env.INGEST_TOKEN && new URL(env.ALERT_WEBHOOK_URL).host === selfHost) {
-      headers["Authorization"] = `Bearer ${env.INGEST_TOKEN}`;
+  const tasks: Promise<unknown>[] = [];
+
+  // Keep a local copy for confirmation/dedup even when the external receiver is configured.
+  const rec = normalizeAlert(buildAlertPayload("generic", ip, trap, action, s, extra), s.last_seen);
+  if (rec) tasks.push(storeAlert(env, rec));
+
+  if (env.ALERT_WEBHOOK_URL) {
+    const payload = buildAlertPayload(env.ALERT_WEBHOOK_TYPE ?? "slack", ip, trap, action, s, extra);
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (env.ALERT_WEBHOOK_TOKEN) {
+      headers["Authorization"] = `Bearer ${env.ALERT_WEBHOOK_TOKEN}`;
+    } else {
+      // Backward-compatible self-ingest path for the lab/default-host dashboard.
+      try {
+        if (env.INGEST_TOKEN && new URL(env.ALERT_WEBHOOK_URL).host === selfHost) {
+          headers["Authorization"] = `Bearer ${env.INGEST_TOKEN}`;
+        }
+      } catch {
+        /* malformed URL: fetch below will fail and be swallowed by safely() */
+      }
     }
-  } catch {
-    /* malformed URL: fetch below will fail and be swallowed by safely() */
+    tasks.push(fetch(env.ALERT_WEBHOOK_URL, { method: "POST", headers, body: JSON.stringify(payload) })
+      .then((r) => {
+        if (!r.ok) console.error(`alert webhook failed: HTTP ${r.status}`);
+      })
+      .catch((e: unknown) => console.error("alert webhook failed:", e instanceof Error ? e.message : "error")));
   }
-  return fetch(env.ALERT_WEBHOOK_URL, { method: "POST", headers, body: JSON.stringify(payload) });
+  return Promise.all(tasks);
 }
 
 /** Everything that happens after a trap hit. Runs inside ctx.waitUntil — never blocks the response. */
@@ -2069,8 +2100,10 @@ async function recordTrapHit(
     trap_ids: [trap.id], blocked: false, tarpit: false,
   };
   let action: Action = "log";
+  let shouldNotify = false;
+  let suppressedSinceLastAlert = 0;
   try {
-    ({ state, action } = await applyTrapHit(env, info.ip, trap, info.ts, mode));
+    ({ state, action, shouldNotify, suppressedSinceLastAlert } = await applyTrapHit(env, info.ip, trap, info.ts, mode));
   } catch (e) {
     console.error("defense update failed:", e instanceof Error ? e.name : "error");
   }
@@ -2100,9 +2133,10 @@ async function recordTrapHit(
       .catch((e: unknown) => console.error("KV trap put failed:", e instanceof Error ? e.message : "error")),
     forwardSplunk(env, hit, "artexpot:trap", info.ts),
   ];
-  if (action !== "log") {
+  if (action !== "log" && shouldNotify) {
     tasks.push(sendAlert(env, info.ip, trap, action, state, {
       method: info.method, path: info.path, ua: info.ua, asn: info.asn, country: info.country, ja3: info.ja3,
+      suppressed_alerts: suppressedSinceLastAlert,
     }, info.host));
   }
   await Promise.all(tasks.map(safely));
@@ -2200,19 +2234,8 @@ async function proxyToVps(request: Request, env: Env, path: string): Promise<Res
 }
 
 async function handleElearning(
-  request: Request, env: Env, ctx: ExecutionContext, info: RequestInfo, url: URL, path: string,
+  request: Request, env: Env, ctx: ExecutionContext, info: RequestInfo, path: string,
 ): Promise<Outcome> {
-  if (path === "/webhook/ingest" && request.method === "POST") {
-    return { response: await handleIngest(request, env), skipLog: true };
-  }
-  if (path === "/api/alerts" && request.method === "GET") {
-    const response = await handleAlertsApi(request, env, url);
-    return { response, skipLog: response.status < 400 };
-  }
-  if (path === "/dashboard" && request.method === "GET") {
-    return { response: dashboardResponse(), skipLog: true };
-  }
-
   const defenseMode = parseDefenseMode(env.DEFENSE_MODE);
   const trapMode = env.TRAP_MODE ?? "detect";
   const trapsActive = trapMode === "detect" || trapMode === "block";
@@ -2231,7 +2254,9 @@ async function handleElearning(
       const bodyPreview = await readBodyPreview(request);
       ctx.waitUntil(safely(recordTrapHit(env, info, trap, false, bodyPreview, defenseMode)));
     }
-    const response = await proxyToVps(request, env, path);
+    const response = env.VPS_PROXY_URL
+      ? await proxyToVps(request, env, path)
+      : trap?.handle(request, path) ?? new Response("502 Bad Gateway", { status: 502 });
     return { response, trapId: trap?.id ?? "EL-hackback-proxy" };
   }
 
@@ -2272,7 +2297,7 @@ export default {
     let outcome: Outcome;
     try {
       if (isElearningHost(url.hostname)) {
-        outcome = await handleElearning(request, env, ctx, info, url, path);
+        outcome = await handleElearning(request, env, ctx, info, path);
       } else {
         outcome = await handle(request, env, ctx, info, url, path);
       }
@@ -2283,8 +2308,8 @@ export default {
         : { response: verboseErrorResponse(path) };
     }
 
-    const response = outcome.trapId ? applyFingerprint(outcome.response, path) : outcome.response;
-    if (!outcome.skipLog) {
+    const response = outcome.trapId && !outcome.trapId.startsWith("EL-") ? applyFingerprint(outcome.response, path) : outcome.response;
+    if (!outcome.skipLog && !outcome.trapId) {
       ctx.waitUntil(
         safely(logRequest(env, info, response.status, hasPlantedKey(request), outcome.trapId, outcome.blocked)),
       );

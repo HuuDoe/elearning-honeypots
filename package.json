@@ -5,7 +5,10 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy --env production",
-    "deploy:lab": "wrangler deploy --env lab"
+    "deploy:lab": "wrangler deploy --config wrangler.lab.toml",
+    "typecheck": "tsc --noEmit",
+    "test:elearning": "bash scripts/test-elearning.sh",
+    "dev:test": "wrangler dev --config wrangler.test.toml --port 18787"
   },
   "devDependencies": {
     "wrangler": "^4.0.0",

@@ -2,57 +2,87 @@ name = "artexpot-defense"
 main = "src/index.ts"
 compatibility_date = "2026-11-01"
 
-# Set via env or `wrangler deploy --account-id <id>`
-# account_id = ""
-
-# KV namespace for trap hit logs (dev/default)
+# Production deployment is in [env.production] below.
+# The top-level config is only for local development. Replace the placeholder KV id for your own dev namespace.
 [[kv_namespaces]]
 binding = "TRAP_LOGS"
-id = "d2445f08ebdc498ca2b8e498928f31fe"
+id = "00000000000000000000000000000000"
 
 [vars]
 TRAP_MODE = "detect"
 DEFENSE_MODE = "alert"
-ALERT_WEBHOOK_TYPE = "slack"
-
-# ---------- Lab environment (diabelstarr.click) ----------
-[env.lab]
-routes = [
-  { pattern = "diabelstarr.click/*", zone_name = "diabelstarr.click" },
-  { pattern = "api.diabelstarr.click/*", zone_name = "diabelstarr.click" },
-  { pattern = "admin.diabelstarr.click/*", zone_name = "diabelstarr.click" }
-]
-
-[[env.lab.kv_namespaces]]
-binding = "TRAP_LOGS"
-id = "d2445f08ebdc498ca2b8e498928f31fe"
-
-[env.lab.vars]
-TRAP_MODE = "detect"
-DEFENSE_MODE = "alert"
-ALERT_WEBHOOK_TYPE = "slack"
+ALERT_WEBHOOK_TYPE = "generic"
 
 # ---------- Production environment (ssi.com.vn) ----------
+# Required before deploy:
+#   1. uncomment/set account_id for the SSI Cloudflare account
+#   2. create the production KV namespace and paste its real id below
+#   3. set ALERT_WEBHOOK_URL and ALERT_WEBHOOK_TOKEN as secrets
 [env.production]
 # account_id = ""  # SSI CF account
+
+# Route boundary decision (D1): only trap paths invoke this Worker.
+# Real eLearning traffic must go directly to origin. Do not replace these with
+# elearning.ssi.com.vn/* unless the security owner explicitly reverses D1.
+#
+# Cloudflare route caveat: exact routes do not match query strings. High-value
+# file traps therefore end in * to catch query strings; that can also invoke the
+# Worker for similarly-prefixed sibling paths, which then pass through if not traps.
 routes = [
-  { pattern = "elearning.ssi.com.vn/*", zone_name = "ssi.com.vn" }
+  { pattern = "elearning.ssi.com.vn/.env*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/main.*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/.git/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/appsettings.json*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/appsettings.development.json*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/appsettings.production.json*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/swagger*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/health", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/healthz", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/api/onlyoffice/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/backup", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/backup/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/api/export/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/uploads/internal", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/uploads/internal/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/api/admin/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/debug/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/phpmyadmin*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/pma*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/wp-content/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/wp-admin/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/wp-login.php*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/actuator", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/actuator/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/-/graphql*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/api/v4/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/docs/internal", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/docs/internal/*", zone_name = "ssi.com.vn" },
+  # Phase 1: these are local detection lures. They are proxied to the VPS only after Phase 2 approval.
+  { pattern = "elearning.ssi.com.vn/simple", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/simple/*", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/api/v1/scorm/validate*", zone_name = "ssi.com.vn" },
+  # Breadcrumb lures: real prod returns SPA fallback for both (confirmed 2026-12-04).
+  { pattern = "elearning.ssi.com.vn/robots.txt", zone_name = "ssi.com.vn" },
+  { pattern = "elearning.ssi.com.vn/sitemap.xml", zone_name = "ssi.com.vn" },
 ]
+
+# /dashboard, /api/alerts, /webhook/ingest: production dashboard/ingest lives on the separate VPS, not on this hostname.
 
 [[env.production.kv_namespaces]]
 binding = "TRAP_LOGS"
-id = ""  # create: wrangler kv namespace create TRAP_LOGS --env production
+id = "00000000000000000000000000000000"  # PLACEHOLDER — replace with real production namespace id before deploy
 
 [env.production.vars]
 TRAP_MODE = "detect"
 DEFENSE_MODE = "alert"
-ALERT_WEBHOOK_TYPE = "slack"
+ALERT_WEBHOOK_TYPE = "generic"
 
-# Secrets (set via `wrangler secret put <NAME> --env <env>`):
-#   SPLUNK_HEC_URL     - e.g. https://splunk.example.com:8088/services/collector/event
-#   SPLUNK_HEC_TOKEN   - HEC auth token
-#   ALERT_WEBHOOK_URL  - Slack/Discord/generic webhook URL
-#   INGEST_TOKEN       - Bearer token for POST /webhook/ingest (required; unset = 401)
-#   DASHBOARD_TOKEN    - Bearer token for GET /api/alerts (required; unset = 401)
-#   VPS_PROXY_URL      - Hackback VPS base URL for /simple/* proxy
-#   VPS_PROXY_TOKEN    - Shared secret for Worker→VPS auth
+# Secrets (set via `wrangler secret put <NAME> --env production`):
+#   ALERT_WEBHOOK_URL    - HTTPS webhook endpoint on the separate VPS dashboard/ingest service
+#   ALERT_WEBHOOK_TOKEN  - Bearer token expected by that VPS webhook endpoint
+#   SPLUNK_HEC_URL       - optional Splunk HEC endpoint
+#   SPLUNK_HEC_TOKEN     - optional Splunk HEC auth token
+#   INGEST_TOKEN         - lab/default-host self-ingest only; not used by production eLearning routes
+#   DASHBOARD_TOKEN      - lab/default-host dashboard only; not used by production eLearning routes
+#   VPS_PROXY_URL        - Phase 2 only; leave unset in Phase 1
+#   VPS_PROXY_TOKEN      - Phase 2 only; leave unset in Phase 1

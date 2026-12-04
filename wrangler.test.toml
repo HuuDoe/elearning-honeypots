@@ -1,0 +1,14 @@
+name = "artexpot-defense-test"
+main = "src/test-elearning-entry.ts"
+compatibility_date = "2026-11-01"
+
+[[kv_namespaces]]
+binding = "TRAP_LOGS"
+id = "00000000000000000000000000000000"
+
+[vars]
+TRAP_MODE = "detect"
+DEFENSE_MODE = "alert"
+ALERT_WEBHOOK_TYPE = "generic"
+ALERT_WEBHOOK_URL = "http://127.0.0.1:18788/webhook"
+ALERT_WEBHOOK_TOKEN = "test-webhook-token"

@@ -1,0 +1,21 @@
+# Example only — copy to wrangler.lab.toml locally and fill in your own lab values.
+# Lab config is intentionally separated from the production deployment config.
+name = "artexpot-defense-lab"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+# account_id = ""
+
+routes = [
+  { pattern = "diabelstarr.click/*", zone_name = "diabelstarr.click" },
+  { pattern = "api.diabelstarr.click/*", zone_name = "diabelstarr.click" },
+  { pattern = "admin.diabelstarr.click/*", zone_name = "diabelstarr.click" },
+]
+
+[[kv_namespaces]]
+binding = "TRAP_LOGS"
+id = "00000000000000000000000000000000"
+
+[vars]
+TRAP_MODE = "detect"
+DEFENSE_MODE = "alert"
+ALERT_WEBHOOK_TYPE = "generic"

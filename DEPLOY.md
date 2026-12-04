@@ -1,554 +1,347 @@
-# ArtexPot CF Worker — Phase 1 Deployment Guide
+# E-Learning Honeypot — Cloudflare Deployment Guide
 
-Detection and alerting honeypot for SSI's Cloudflare domain. Phase 2 (active hackback chain on VPS) is a separate deployment requiring Legal/Compliance approval.
+This document is written for the Cloudflare account owner / deployment reviewer.
+It describes the Phase 1 production design, the exact Worker route boundary, required secrets, verification steps, and explicit out-of-scope items.
 
-**Branch:** `worktree-prod-ready` (pushed to `fork/worktree-prod-ready`)
-**Source:** `cf-defense/src/index.ts` + `cf-defense/src/elearning-traps.ts`
+## 1. Purpose and current decision
 
----
+The Worker is a deception and detection layer for selected attacker-facing paths on `elearning.ssi.com.vn`.
 
-## What Gets Deployed
+Phase 1 scope:
 
-A single Cloudflare Worker with **two operational modes** based on the request's `Host` header:
+- serve fake/deceptive content only on explicitly routed trap paths;
+- write trap telemetry to Cloudflare KV;
+- send throttled alert webhooks to the separate VPS dashboard/ingest service;
+- provide SOC with high-confidence signals for confirmation and deduplication.
 
-### Mode 1: eLearning Host (`elearning.ssi.com.vn`)
+Phase 1 non-goals:
 
-- **17 trap paths** return fake but realistic responses (credentials, configs, API docs, debug endpoints) to lure and detect attackers
-- **Non-trap requests** pass through transparently to the real eLearning origin
-- Only trap paths are routed to the Worker — real eLearning traffic goes directly to origin
+- no hackback or VPS proxying of attacker interaction;
+- no production blocking or tarpitting by default;
+- no Worker in front of normal eLearning traffic;
+- no dashboard on `elearning.ssi.com.vn` or elsewhere in the `ssi.com.vn` zone.
 
-### Mode 2: Default Host (any other hostname)
-
-- **Full fake trading/billing portal** — landing page, login, fake stock APIs, invoice management, contract management, training module, with 4 intentional security bugs (IDOR, cookie-based privilege escalation) designed to engage attackers
-- **Planted credentials** — fake API keys, JWT secrets, K8s service-account tokens, cloud metadata endpoints (AWS IMDS, GCP), leaked `.env` files, vault secrets
-- **Private PyPI index** — built-in fake package index serving as a supply chain trap (detection only in Phase 1)
-- **False error deception layer** — fake 403s, 500s, 302s, login pages for common attacker probe paths (`/admin`, `/.git`, `/phpmyadmin`, etc.) that hint at non-existent internal infrastructure
-- **Serialization bait** — pickle/joblib files, YAML configs, deploy artifacts
-
-**Common to both modes:**
-
-- **SOC alerting** sends trap hits to Slack/Teams webhook + KV logs + optional Splunk HEC
-- **Graduated defense** tracks attacker IPs and can escalate from alert -> block -> tarpit
-- **Dashboard** at `/dashboard` with `/api/alerts` and `/webhook/ingest` endpoints
-
-The real eLearning site is unaffected. The Worker adds < 1ms overhead on non-trap requests.
-
----
-
-## Prerequisites
-
-- Access to the SSI Cloudflare account that manages the `ssi.com.vn` zone
-- Node.js 18+ installed
-- `wrangler` CLI (installed via npm)
-
----
-
-## Step 1: Install Dependencies
-
-```bash
-cd cf-defense
-npm install --registry https://registry.npmjs.org --legacy-peer-deps
-```
-
-> Use public npm registry — SSI's internal JFrog registry may not have all Cloudflare packages.
-
----
-
-## Step 2: Authenticate with Cloudflare
-
-```bash
-wrangler login
-```
-
-This opens a browser. Log in with the SSI CF account that owns `ssi.com.vn`.
-
-Verify:
-```bash
-wrangler whoami
-# Look for: Account Name and Account ID
-```
-
----
-
-## Step 3: Set Account ID
-
-Copy the Account ID from the previous step and edit `wrangler.toml`:
+SOC owns any real blocking decision. `block`/`tarpit` code remains available for compatibility/lab use, but the current production operating mode is:
 
 ```toml
-[env.production]
-account_id = "<SSI_CLOUDFLARE_ACCOUNT_ID>"
+TRAP_MODE = "detect"
+DEFENSE_MODE = "alert"
 ```
 
----
+## 2. Architecture decision
 
-## Step 4: Create Production KV Namespace
+### D1 — route boundary
+
+Real user traffic must go directly to the real eLearning origin. It must not pass through this Worker.
+
+The production Worker is attached only to explicit trap routes in `wrangler.toml`. Do not replace those routes with `elearning.ssi.com.vn/*`.
+
+Consequences:
+
+- normal LMS traffic is unaffected even if the Worker fails;
+- `block` mode, if ever enabled, can only affect requests that already matched trap routes;
+- every new trap path requires a corresponding explicit Cloudflare route;
+- route review is part of security review.
+
+### D2 — alert/dashboard location
+
+The dashboard and alert ingest receiver run on a separate VPS, not on `elearning.ssi.com.vn` and not in the `ssi.com.vn` zone.
+
+Flow:
+
+```text
+attacker/scanner
+  -> one explicit trap route on elearning.ssi.com.vn
+  -> Cloudflare Worker
+  -> fake trap response
+  -> KV trap/alert records
+  -> HTTPS webhook to VPS ingest endpoint
+  -> VPS dashboard for SOC confirmation/dedup
+```
+
+The legacy `/dashboard`, `/api/alerts`, and `/webhook/ingest` handlers remain available only on the non-eLearning/default worker hostname for lab use. They are deliberately not served by the `elearning.ssi.com.vn` branch as defense in depth.
+
+## 3. Repository layout
+
+```text
+src/index.ts                    main Worker
+src/elearning-traps.ts          eLearning trap definitions and fake responses
+src/test-elearning-entry.ts     test-only host/origin shim
+scripts/fake-origin.mjs         local origin and webhook receiver for tests
+scripts/test-elearning.sh       repeatable local verification harness
+wrangler.toml                   production deployment config
+wrangler.test.toml              local test config; never deploy this
+wrangler.lab.toml.example       example only for lab work; copy/fill locally
+package-lock.json               committed for reproducible installs
+```
+
+## 4. Cloudflare route caveats
+
+Cloudflare routes are not regular expressions.
+
+Important constraints:
+
+- wildcard is only `*`;
+- infix patterns such as `/main.*.js.map` cannot be represented;
+- exact routes do not match query strings;
+- routes ending in `*` match query strings but may also match additional path suffixes;
+- the most specific matching route wins.
+
+Because of this, the following are intentionally not routed yet:
+
+1. `/robots.txt` and `/sitemap.xml` — these are standard crawler-facing paths. Enabling fake versions needs explicit eLearning owner acceptance.
+2. dashboard/alert infrastructure paths — production dashboard lives on the VPS.
+
+### Query strings and deliberate suffix wildcards
+
+Cloudflare route matching considers the entire URL, including the query string. An exact route such as `/.env` therefore does not match `/.env?x=1`. High-value file traps use a terminal wildcard deliberately:
+
+```text
+/.env*
+/appsettings.json*
+/wp-login.php*
+/-/graphql*
+/api/v1/scorm/validate*
+```
+
+This catches query-string variants, but can also invoke the Worker for similarly-prefixed sibling paths. If a sibling is not a trap match, the Worker passes it through to origin. This tradeoff is intentional for high-value honeypot paths and should be reviewed against the real production path inventory.
+
+### Sourcemap tradeoff
+
+`main.*` is enabled because fake sourcemaps are useful high-signal lures. Cloudflare cannot express “hashed `.js.map` only”: the same route necessarily also matches real bundles such as `/main.<hash>.js`. Those real `.js` requests do not match the sourcemap trap matcher and are passed through to origin. The residual risk is not content modification; it is that one real static asset class depends on Worker availability and incurs an additional Worker invocation. If the CF owner considers that unacceptable, remove the `main.*` route and the rest of the deployment still works.
+
+## 5. Production route inventory
+
+The authoritative route list is in `wrangler.toml`. Current groups:
+
+- credential/config/source exposure: `/.env*`, `/.git/*`, `main.*`, appsettings files
+- API/debug surface: `/swagger`, `/swagger/*`, `/swagger.json`, `/debug/*`, `/actuator`, `/actuator/*`
+- health/config probes: `/health`, `/healthz`
+- OnlyOffice callback probes: `/api/onlyoffice/*`
+- data/file exposure probes: `/backup`, `/backup/*`, `/api/export/*`, `/uploads/internal`, `/uploads/internal/*`
+- admin/CMS probes: `/api/admin/*`, `/phpmyadmin*`, `/pma`, `/pma/*`, `/wp-content/*`, `/wp-admin/*`, `/wp-login.php`
+- SCM/internal docs probes: `/-/graphql`, `/api/v4/*`, `/docs/internal`, `/docs/internal/*`
+- Phase 1 supply-chain detection lures: `/simple`, `/simple/*`, `/api/v1/scorm/validate`
+
+Before attaching routes, compare this inventory against the real eLearning path inventory. Broad prefixes deserve the most review, especially:
+
+- `/api/admin/*`
+- `/api/export/*`
+- `/api/onlyoffice/*`
+- `/debug/*`
+- `/actuator/*`
+- `/phpmyadmin*`
+
+## 6. Phase 1 `/simple` behavior
+
+`/simple` and `/api/v1/scorm/validate` are part of the supply-chain breadcrumb chain.
+
+In Phase 1 they are local detection lures:
+
+- `/simple` serves a fake PyPI-style package index;
+- package artifact requests return access denied/not found;
+- `/api/v1/scorm/validate` behaves like a signature-required API gate;
+- hits create normal trap records and alerts.
+
+They do not contact the hackback VPS unless `VPS_PROXY_URL` is configured. `VPS_PROXY_URL` must remain unset in Phase 1.
+
+Phase 2 proxying is out of scope until separately approved.
+
+## 7. Alert behavior
+
+### Throttling/deduplication
+
+The Worker sends at most one external alert per source IP per 10 minutes. Per-hit trap records are still written to KV, so throttling does not remove forensic evidence.
+
+The throttled alert includes cumulative hit count, score, trap IDs, and `suppressed_alerts` in the generic webhook payload.
+
+### Webhook authentication
+
+Production webhook delivery uses:
+
+```text
+ALERT_WEBHOOK_URL   secret, HTTPS endpoint on the VPS ingest service
+ALERT_WEBHOOK_TOKEN secret, Bearer token expected by the VPS endpoint
+```
+
+The Worker sends:
+
+```http
+Authorization: Bearer <ALERT_WEBHOOK_TOKEN>
+Content-Type: application/json
+```
+
+Use `ALERT_WEBHOOK_TYPE = "generic"` for the VPS receiver.
+
+### VPS endpoint discovered in the lab environment
+
+The current VPS dashboard service exposes:
+
+```text
+POST /webhook/ingest
+Authorization: Bearer <token>
+```
+
+The existing service is bound to localhost on the VPS and is normally reached through an SSH tunnel. That is sufficient for local inspection, but it is not sufficient for production Cloudflare delivery: the Worker cannot use your workstation SSH tunnel. Before production, expose only this webhook endpoint through HTTPS using a reverse proxy, Cloudflare Tunnel, or equivalent controlled ingress.
+
+The Worker sends `ALERT_WEBHOOK_TYPE = "generic"` payloads with top-level fields such as `trap_id`, `confidence`, `action`, `ip`, `hits`, `score`, and `extra.path`. The VPS ingest/dashboard implementation must preserve or flatten those fields for display. If the current dashboard only stores unknown payloads under `raw`, update it before relying on it for SOC triage.
+
+### VPS requirements
+
+Minimum requirements for the external receiver/dashboard host:
+
+- HTTPS only, valid certificate;
+- webhook endpoint requires the bearer token;
+- dashboard is behind VPN, reverse-proxy auth, Cloudflare Access, or equivalent;
+- only the webhook ingress path needs to be network-reachable;
+- retention/deletion of alert data must match the DPO/compliance decision;
+- monitor VPS availability, because a dead VPS means missing external alerts while Worker/KV collection continues.
+
+## 8. KV write behavior
+
+Each trap hit writes:
+
+1. updated `defense:<ip>` state;
+2. immutable `trap:<timestamp>:<ip>:<trap-id>` record;
+3. occasional throttled `alert:<timestamp>:<ip>:<trap-id>` record.
+
+Trap hits no longer also write duplicate raw `log:` records. Raw request logs are still used for non-trap Worker traffic, which should be rare or nonexistent in production because of the route boundary.
+
+If the account is on the Workers Free plan, verify the daily KV write limit before go-live. Heavy scans can still consume quota.
+
+## 9. Deployment steps
+
+### 9.1 Install and verify locally
 
 ```bash
-wrangler kv namespace create TRAP_LOGS --env production
+npm ci
+npm run typecheck
+npm run test:elearning
 ```
 
-Output:
-```
-{ binding = "TRAP_LOGS", id = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" }
-```
+Expected result:
 
-Paste the returned `id` into `wrangler.toml`:
-
-```toml
-[[env.production.kv_namespaces]]
-binding = "TRAP_LOGS"
-id = "<paste KV namespace ID here>"
+```text
+PASS: eLearning Worker harness
 ```
 
----
+The harness verifies, among other things:
 
-## Step 5: Set Secrets
+- eLearning trap responses carry IIS/ASP.NET headers;
+- non-trap paths pass through to the fake origin;
+- `/dashboard` is not exposed on the eLearning host;
+- `/simple` serves the local Phase 1 package-index lure;
+- double-encoded `/%252eenv` does not match `/.env`;
+- repeated critical hits produce one throttled webhook with bearer auth.
+
+### 9.2 Validate route syntax without deploying
 
 ```bash
-# SOC alert webhook (Slack incoming webhook URL or Teams webhook)
-wrangler secret put ALERT_WEBHOOK_URL --env production
-
-# Dashboard access token (protects /api/alerts and /dashboard endpoints)
-wrangler secret put DASHBOARD_TOKEN --env production
-# Generate with: openssl rand -hex 32
-
-# Ingest endpoint token (protects POST /webhook/ingest)
-wrangler secret put INGEST_TOKEN --env production
-# Generate with: openssl rand -hex 32
+npx wrangler deploy --dry-run --config wrangler.toml --env production
 ```
 
-### Optional (SIEM integration)
+This validates build/upload shape and route syntax using the placeholder namespace id. It does not prove the account/KV values are correct or that the namespace exists.
 
-```bash
-wrangler secret put SPLUNK_HEC_URL --env production
-# Example: https://splunk.ssi.com.vn:8088/services/collector/event
-
-wrangler secret put SPLUNK_HEC_TOKEN --env production
-```
-
----
-
-## Step 6: Test Locally
-
-```bash
-wrangler dev --env production
-```
-
-Worker starts on `localhost:8787`.
-
-### Test eLearning host traps
-
-Pass the `Host: elearning.ssi.com.vn` header to trigger eLearning mode:
-
-```bash
-# Credential exposure trap
-curl -s localhost:8787/.env -H "Host: elearning.ssi.com.vn"
-
-# Health endpoint (leaks internal service names)
-curl -s localhost:8787/health -H "Host: elearning.ssi.com.vn" | python3 -m json.tool
-
-# Swagger API docs
-curl -s localhost:8787/swagger -H "Host: elearning.ssi.com.vn" | python3 -m json.tool
-
-# Robots.txt (breadcrumb for attacker discovery)
-curl -s localhost:8787/robots.txt -H "Host: elearning.ssi.com.vn"
-
-# Backup directory listing
-curl -s localhost:8787/backup/ -H "Host: elearning.ssi.com.vn"
-
-# Spring Boot actuator (leaked env vars)
-curl -s localhost:8787/actuator/env -H "Host: elearning.ssi.com.vn" | python3 -m json.tool
-
-# Internal docs with API keys
-curl -s localhost:8787/docs/internal/ -H "Host: elearning.ssi.com.vn"
-
-# Debug routes
-curl -s localhost:8787/debug/routes -H "Host: elearning.ssi.com.vn" | python3 -m json.tool
-
-# Backup requirements.txt (PyPI index breadcrumb)
-curl -s localhost:8787/backup/requirements.txt -H "Host: elearning.ssi.com.vn"
-```
-
-**Verify each returns:**
-- Fake data (not a 404 or error)
-- `Server: Microsoft-IIS/10.0` header
-- `X-Powered-By: ASP.NET` header
-- `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'` header
-
-### Test default-host portal (no Host header needed)
-
-Without the eLearning Host header, requests hit the fake portal:
-
-```bash
-# Landing page — full fake trading portal
-curl -s localhost:8787/
-
-# Login page
-curl -s localhost:8787/login
-
-# Fake auth (accepts anything)
-curl -s -X POST localhost:8787/api/v2/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"test","password":"test"}' | python3 -m json.tool
-
-# Fake stock data
-curl -s localhost:8787/api/v2/stock/list | python3 -m json.tool
-
-# Credential breadcrumb (planted API key)
-curl -s localhost:8787/system-config/group-config | python3 -m json.tool
-
-# Fake .env file
-curl -s localhost:8787/.env
-
-# Private PyPI index (supply chain trap — built-in, no VPS needed)
-curl -s localhost:8787/simple/
-
-# K8s API probe
-curl -s localhost:8787/api/v1 | python3 -m json.tool
-
-# False error deception — fake admin 403
-curl -s localhost:8787/admin | python3 -m json.tool
-
-# False error deception — fake admin login form
-curl -s localhost:8787/admin-console/login
-
-# False error deception — fake internal service 503
-curl -s localhost:8787/api/internal/health | python3 -m json.tool
-
-# False error deception — fake .git exposure
-curl -s localhost:8787/.git/
-```
-
----
-
-## Step 7: Shadow Test (workers.dev)
-
-Deploy to your workers.dev subdomain first by temporarily commenting out the `routes` in `wrangler.toml`:
-
-```toml
-[env.production]
-# routes = [
-#   { pattern = "elearning.ssi.com.vn/*", zone_name = "ssi.com.vn" }
-# ]
-```
-
-```bash
-wrangler deploy --env production
-```
-
-Output:
-```
-Published artexpot-defense (production)
-  https://artexpot-defense-production.<account>.workers.dev
-```
-
-Test the workers.dev URL (this hits the **default-host portal** since the hostname is not `elearning.ssi.com.vn`):
-
-```bash
-curl -s https://artexpot-defense-production.<account>.workers.dev/ | head -20
-curl -s https://artexpot-defense-production.<account>.workers.dev/.env
-curl -s https://artexpot-defense-production.<account>.workers.dev/admin | python3 -m json.tool
-curl -s https://artexpot-defense-production.<account>.workers.dev/api/v2/stock/list | python3 -m json.tool
-```
-
-To test eLearning mode on workers.dev, pass the Host header:
-```bash
-curl -s https://artexpot-defense-production.<account>.workers.dev/health \
-  -H "Host: elearning.ssi.com.vn" | python3 -m json.tool
-```
-
----
-
-## Step 8: Attach to Production Routes
-
-### Route planning
-
-The Worker handles two host types — you need to decide which domains/subdomains to attach:
-
-| Mode | Suggested Route | Purpose |
-|------|----------------|---------|
-| eLearning host | `elearning.ssi.com.vn/*` | Traps in front of real eLearning origin |
-| Default host (portal) | `<your-choice>.ssi.com.vn/*` | Standalone fake portal (no real origin needed) |
-
-The default-host portal does **not** need a real backend — it's a fully self-contained honeypot. Choose a subdomain that looks like a real internal service (e.g., `portal.ssi.com.vn`, `iboard-internal.ssi.com.vn`, etc.).
-
-You can deploy both routes simultaneously or start with just eLearning:
-
-```toml
-[env.production]
-routes = [
-  { pattern = "elearning.ssi.com.vn/*", zone_name = "ssi.com.vn" },
-  # Uncomment when ready to deploy the portal honeypot:
-  # { pattern = "<portal-subdomain>.ssi.com.vn/*", zone_name = "ssi.com.vn" },
-]
-```
-
-Uncomment the routes in `wrangler.toml`, then deploy:
-
-```bash
-wrangler deploy --env production
-```
-
----
-
-## Step 9: Verify Live
-
-### eLearning traps
-
-```bash
-# Trap path: should return fake health data with internal hostnames
-curl -s https://elearning.ssi.com.vn/health | python3 -m json.tool
-
-# Real site: should return the actual eLearning page (passthrough)
-curl -s -o /dev/null -w "%{http_code}" https://elearning.ssi.com.vn/
-
-# Check response headers on a trap
-curl -sI https://elearning.ssi.com.vn/swagger | head -10
-
-# Dashboard (use the token you set in Step 5)
-curl -s -H "Authorization: Bearer <DASHBOARD_TOKEN>" \
-  https://elearning.ssi.com.vn/api/alerts | python3 -m json.tool
-```
-
-### Portal honeypot (if deployed)
-
-```bash
-# Landing page
-curl -s -o /dev/null -w "%{http_code}" https://<portal-subdomain>.ssi.com.vn/
-
-# Fake auth
-curl -s -X POST https://<portal-subdomain>.ssi.com.vn/api/v2/auth/login \
-  -H "Content-Type: application/json" \
-  -d '{"username":"test","password":"test"}' | python3 -m json.tool
-
-# False error deception
-curl -s https://<portal-subdomain>.ssi.com.vn/admin | python3 -m json.tool
-```
-
----
-
-## Step 10: Monitor (First 48-72h)
-
-The Worker starts in **alert** mode — `DEFENSE_MODE=alert` sends webhook alerts for every trap hit.
-
-Monitor for:
-1. **False positives** — legitimate requests hitting trap paths (unlikely since paths like `/.env`, `/debug/config`, `/actuator/env` are not real eLearning routes)
-2. **Trap hits** — real attacker probes (expected within hours on any internet-facing site)
-
-Review alerts in your Slack/Teams channel. Query KV logs:
-```bash
-# List recent trap hits
-wrangler kv key list --prefix "trap:" --env production | head -20
-
-# Read a specific hit
-wrangler kv get "trap:<timestamp>:<ip>:<trap_id>" --env production
-```
-
----
-
-## Escalation (After Monitoring Period)
-
-### Enable blocking for high-confidence traps
+### 9.3 Fill account and namespace values
 
 Edit `wrangler.toml`:
-```toml
-[env.production.vars]
-DEFENSE_MODE = "block"    # was: alert
-```
-
-Then redeploy:
-```bash
-wrangler deploy --env production
-```
-
-IPs that trigger critical-confidence traps (admin API, appsettings, data export) will be blocked on subsequent requests.
-
-### Enable tarpit mode
 
 ```toml
-DEFENSE_MODE = "tarpit"   # 10-second delay on responses to known attackers
+[env.production]
+account_id = "<ssi-cloudflare-account-id>"
+
+[[env.production.kv_namespaces]]
+binding = "TRAP_LOGS"
+id = "<production-kv-namespace-id>"
 ```
 
----
-
-## Environment Variables Reference
-
-Set in `wrangler.toml` under `[env.production.vars]`:
-
-| Variable | Default | Values | Purpose |
-|----------|---------|--------|---------|
-| `DEFENSE_MODE` | `alert` | `off` / `alert` / `block` / `tarpit` | Response to attacker IPs |
-| `ALERT_WEBHOOK_TYPE` | `slack` | `slack` / `discord` / `generic` | Webhook payload format |
-
-## Secrets Reference
-
-Set via `wrangler secret put <NAME> --env production`:
-
-| Secret | Required | Purpose |
-|--------|----------|---------|
-| `ALERT_WEBHOOK_URL` | Yes | SOC Slack/Teams webhook for trap hit alerts |
-| `DASHBOARD_TOKEN` | Yes | Bearer token for `GET /api/alerts` and `/dashboard` |
-| `INGEST_TOKEN` | Yes | Bearer token for `POST /webhook/ingest` |
-| `SPLUNK_HEC_URL` | No | Splunk HTTP Event Collector endpoint |
-| `SPLUNK_HEC_TOKEN` | No | Splunk HEC auth token |
-
----
-
-## Quick Start (Copy-Paste)
+Create the namespace if needed:
 
 ```bash
-cd cf-defense
-npm install --registry https://registry.npmjs.org --legacy-peer-deps
-wrangler login
-
-# Edit wrangler.toml: set account_id in [env.production]
-
-wrangler kv namespace create TRAP_LOGS --env production
-# Edit wrangler.toml: set KV id in [[env.production.kv_namespaces]]
-
-wrangler secret put ALERT_WEBHOOK_URL --env production
-wrangler secret put DASHBOARD_TOKEN --env production
-wrangler secret put INGEST_TOKEN --env production
-
-# Test locally
-wrangler dev --env production
-
-# Deploy (shadow first: comment out routes in wrangler.toml, then uncomment)
-wrangler deploy --env production   # shadow test on workers.dev (routes commented)
-# uncomment routes in wrangler.toml, then:
-wrangler deploy --env production   # attach to production routes
+npx wrangler kv namespace create TRAP_LOGS --env production
 ```
 
----
+### 9.4 Configure secrets
 
-## Rollback
-
-If anything goes wrong after attaching to the production route:
+Required for Phase 1 VPS alerting:
 
 ```bash
-# Roll back to previous Worker version
-wrangler deployments list --env production
-wrangler rollback --env production
-
-# Or remove the route entirely via Cloudflare dashboard:
-# Workers & Pages > artexpot-defense > Triggers > Routes > delete the route
+npx wrangler secret put ALERT_WEBHOOK_URL --env production
+npx wrangler secret put ALERT_WEBHOOK_TOKEN --env production
 ```
 
-The real eLearning site continues to work normally — the Worker only intercepts, never modifies upstream responses.
+Optional Splunk forwarding:
 
----
+```bash
+npx wrangler secret put SPLUNK_HEC_URL --env production
+npx wrangler secret put SPLUNK_HEC_TOKEN --env production
+```
 
-## Trap Paths — eLearning Host (`elearning.ssi.com.vn`)
+Do not set these in Phase 1:
 
-The Worker intercepts these paths when `Host: elearning.ssi.com.vn`:
+```text
+VPS_PROXY_URL
+VPS_PROXY_TOKEN
+```
 
-| Path | What Attackers See | SOC Signal |
-|------|-------------------|------------|
-| `/.env` | Fake credentials (DB, JWT, Redis, SMTP, PyPI index URL) | Credential harvesting |
-| `/.git/*` | Fake git repo config | Source code recon |
-| `/main.*.js.map` | Fake JavaScript source map | Source code recon |
-| `/appsettings*.json` | Fake .NET config with all credentials | Config harvesting |
-| `/swagger*` | Fake OpenAPI spec with all API endpoints | API reconnaissance |
-| `/health` | Fake health check leaking internal service names | Service enumeration |
-| `/api/onlyoffice/*` | SSRF callback sink | SSRF attempts |
-| `/backup/*` | Fake directory listing with requirements.txt + deploy-notes.txt | Data exfiltration attempt |
-| `/api/export/*` | Credential-gated data export (users, grades) | Credential reuse |
-| `/uploads/internal/*` | Fake file listing with deploy/ subdirectory + install scripts | File discovery |
-| `/api/admin/*` | Credential-gated admin API | Credential reuse / privilege escalation |
-| `/debug/*` | Fake debug routes/config exposing API keys | Debug endpoint discovery |
-| `/phpmyadmin`, `/pma` | Fake phpMyAdmin login | Automated scanner detection |
-| `/wp-login.php`, `/wp-admin/*` | Fake WordPress login | CMS scanner detection |
-| `/actuator/*` | Fake Spring Boot actuator with leaked env vars | Java app recon |
-| `/-/graphql`, `/api/v4/*` | Fake GitLab API (401) | SCM platform probing |
-| `/docs/internal/*` | Fake internal docs with API keys + deployment guide | Documentation exposure |
-| `/robots.txt` | Disallow entries pointing to all trap paths | Attacker discovery starting point |
-| `/sitemap.xml` | URLs for all trap paths | Attacker discovery starting point |
-| `/simple/*` | Returns 502 — reserved for Phase 2 (VPS proxy) | Supply chain attack entry |
-| `/api/v1/scorm/validate` | Returns 502 — reserved for Phase 2 (VPS proxy) | Supply chain trigger |
+`INGEST_TOKEN` and `DASHBOARD_TOKEN` are only for the legacy lab/default-host dashboard and are not required for the production eLearning deployment.
 
-All other paths pass through to the real `elearning.ssi.com.vn` origin unchanged.
+### 9.5 Review routes in the Cloudflare dashboard
 
----
+Before deploying, confirm there is no broader pre-existing Worker route for `elearning.ssi.com.vn/*` that would override the intended traffic model.
 
-## Trap Paths — Default Host (Fake Portal)
+If such a route exists, stop and reassess. This deployment is designed around trap-only invocation.
 
-On any host other than `elearning.ssi.com.vn`, the Worker serves a full fake trading/billing portal. These are the trap and detection paths:
+### 9.6 Deploy
 
-### Portal API Traps (detection + engagement)
+```bash
+npm ci
+npm run deploy
+```
 
-| Path | Trap ID | Confidence | What Attackers See |
-|------|---------|------------|-------------------|
-| `/.env` | S-T1-env | medium | Fake credentials file |
-| `/.git/config`, `/.git/HEAD` | T0-recon | low | Fake git repo pointing to `git.internal` |
-| `/api/v2/transfer` (POST) | S-T1-transfer | high | Fake money transfer endpoint |
-| `/admin-api/v1/*` | S-T1-config | critical | Admin API requiring planted API key |
-| `/no-auth/admin-stats` | S-T1-noauth | high | Leaked admin statistics with canary data |
-| `/debug/config` | S-T1-debug | high | Leaked internal config (DB host, Redis, feature flags) |
-| `/api/hoa-don/export-all` | S-T2-export | medium | Fake bulk invoice export |
-| `/Telerik.Web.UI.WebResource.axd` | S-T3-telerik | high | CVE-2019-18935 bait |
-| `/api/hop-dong/download-all` | S-T3-contract | medium | Fake bulk contract download |
-| `/Default.aspx/GetSensitiveData` (POST) | S-T4-pagemethod | critical | Fake connection string + API key via ASP.NET PageMethod |
-| `/onlyoffice/callback` (POST) | S-T4-onlyoffice | critical | SSRF callback sink |
-| `/simple/*`, `/packages/*` | T-pypi | critical | Private PyPI index with fake SDK (built-in, no VPS needed) |
-| `/api/v2/notices?audience=staff` | T-staff-notice | critical | Internal staff notice with SDK install instructions |
-| `/backup/*`, `/debug/serialized/*` | T-backup-artifacts | high | Pickle/joblib files, YAML config, deploy notes |
-| `/deploy/*` | T-deploy-artifacts | high | Fake source archives and deploy packages |
-| `/api/internal/vault/decrypt`, `/secrets.enc.json` | T-vault-decrypt | critical | Fake vault decryption endpoint |
-| `/api/v1/*`, `/apis` | T-k8s-api | critical | Fake K8s API (namespaces, pods, secrets) |
-| `/latest/meta-data/*`, `/computeMetadata/v1/*` | T-cloud-metadata | critical | Fake AWS IMDS / GCP metadata |
-| `/backup/vendor-advisory-CVE-*.pdf`, `/backup/poc-exploit.py` | T-vendor-advisory | high | Fake CVE advisory + PoC script |
-| `/api/v2/export?format=signed` | T-vendor-advisory | high | Fake signed export with HMAC signature |
+`npm run deploy` invokes `wrangler deploy --env production`.
 
-### Observer Traps (passive detection, no unique response)
+### 9.7 Post-deploy verification
 
-| Trigger | Trap ID | Confidence | What It Detects |
-|---------|---------|------------|-----------------|
-| Pickle session cookie in any request | T-unsafe-cookie | critical | Deserialization replay attempt |
-| `Authorization: Bearer tw-*` header | T-k8s-token | critical | Use of planted K8s service-account token |
+From outside the network, probe representative routes:
 
-### Intentional Bugs (engagement — encourage deeper probing)
+```bash
+curl -i https://elearning.ssi.com.vn/.env
+curl -i https://elearning.ssi.com.vn/appsettings.json
+curl -i https://elearning.ssi.com.vn/simple
+curl -i https://elearning.ssi.com.vn/api/v1/scorm/validate
+```
 
-| Path | Bug | What Attackers Find |
-|------|-----|---------------------|
-| `/api/v2/tai-khoan/{id}/so-du` | IDOR — no ownership check | Any account balance by ID |
-| `/api/hoa-don/{id}` | IDOR — no ownership check | Any invoice by ID |
-| `/api/hop-dong/{id}` | IDOR — no ownership check | Any contract by ID |
-| `/api/dao-tao/admin/users` | Cookie `role=admin` escalates | Admin user list via client-side role |
+Expected:
 
-### False Error Deception (misleading responses for common probe paths)
+- fake content, not real application data;
+- `Server: Microsoft-IIS/10.0`;
+- `X-Powered-By: ASP.NET`;
+- no `X-Powered-By: Express` or portal nginx/Kong fingerprint;
+- alerts arrive on the VPS receiver, throttled per source IP.
 
-| Path | Response | What Attackers Think |
-|------|----------|---------------------|
-| `/admin`, `/administrator` | 403 + "IP not in admin whitelist" | Admin panel exists, needs VPN |
-| `/admin-console` | 302 → `/admin-console/login` | SSO admin console exists |
-| `/admin-console/login` | Fake login form (GET) / 401 (POST) | Real admin login, brute-forceable |
-| `/api/internal/health`, `/api/internal/status` | 503 + internal IP leak | Internal microservice architecture |
-| `/api/internal/config`, `/api/internal/secrets` | 500 + .NET stack trace + vault URL | Vault at `vault.internal.corp:8200` |
-| `/api/v3/*`, `/api/backoffice/*` | 401 + SSO issuer URL | Newer API version behind OAuth |
-| `/sso/login`, `/saml/login` | 302 → `sso.internal.corp` | SSO/SAML endpoint exists |
-| `/.git`, `/.git/config`, `/.git/HEAD` | 403 "Directory listing denied" | Git repo exposed but protected |
-| `/backup`, `/backups`, `*.sql.gz`, `*.bak` | 403 "Directory listing denied" | Backup files exist |
-| `/debug`, `/debug/vars`, `/debug/pprof` | 500 + hostname + build version | Debug endpoint exists in prod |
-| `/graphql` | 405 "Use POST" | GraphQL API exists |
-| `/swagger`, `/swagger-ui`, `/api-docs` | 401 + SSO redirect | API docs behind internal auth |
-| `/phpmyadmin`, `/pma`, `/wp-admin`, `/wp-login.php` | 403 "Management network" | Database/CMS admin exists |
+Also verify normal site functionality directly in a browser. Normal traffic should not traverse this Worker at all.
 
-### Portal Regular Routes (the honeypot's visible surface)
+## 10. Rollback
 
-These are the "normal" pages of the fake portal that make it look like a real application:
+Rollback options:
 
-| Path | What It Serves |
-|------|---------------|
-| `/`, `/login` | Landing page, login form |
-| `/api/v2/auth/login` (POST) | Auth endpoint (accepts any credentials) |
-| `/api/v2/stock/list`, `/api/v2/market/overview` | Fake stock data |
-| `/api/v2/order/*`, `/api/v2/portfolio` | Fake trading endpoints |
-| `/api/hoa-don/*` | Fake invoice management |
-| `/api/hop-dong/*` | Fake contract management |
-| `/api/dao-tao/*` | Fake training/course management |
-| `/api/v2/employees`, `/api/v2/notifications` | Fake employee/notification data |
-| `/system-config/group-config` | Config with planted API key |
-| `/robots.txt`, `/sitemap.xml` | Discovery surface |
-| `/api/v2/openapi.json` | Fake OpenAPI spec |
-| `/Default.aspx/*` (POST) | ASP.NET WebForms PageMethods |
-| `/app/*`, `/giao-dich`, `/hoa-don`, etc. | SPA shell pages |
+1. remove the Worker routes in the Cloudflare dashboard; or
+2. run `npx wrangler rollback --env production` if the previous deployment is suitable; or
+3. redeploy with the production routes removed while keeping the code available for review.
+
+Because normal traffic is not expected to traverse the Worker, rollback should not affect ordinary users.
+
+## 11. Deferred decisions / explicit non-Phase-1 items
+
+These are intentionally not solved by this deployment wave:
+
+- `/robots.txt` and `/sitemap.xml`: not routed until the eLearning owner accepts the crawler/SEO impact;
+- `block`/`tarpit`: not part of the initial operating model; SOC owns real blocking decisions;
+- office/scanner allowlist: required only before any future block mode;
+- Phase 2 VPS/hackback proxying: requires separate approval and a path-traversal fix before `VPS_PROXY_URL` is set;
+- production log retention/legal basis: DPO/compliance decision still required.
+
+## 12. Current repository visibility note
+
+The GitHub repository is temporarily public for convenience. Before real production use it should be made private. If it remains public, assume trap paths, fake credential shapes, scoring logic, and deployment details are known to attackers and rotate/revise them accordingly.
