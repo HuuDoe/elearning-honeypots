@@ -1,0 +1,58 @@
+name = "artexpot-defense"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+# Set via env or `wrangler deploy --account-id <id>`
+# account_id = ""
+
+# KV namespace for trap hit logs (dev/default)
+[[kv_namespaces]]
+binding = "TRAP_LOGS"
+id = "d2445f08ebdc498ca2b8e498928f31fe"
+
+[vars]
+TRAP_MODE = "detect"
+DEFENSE_MODE = "alert"
+ALERT_WEBHOOK_TYPE = "slack"
+
+# ---------- Lab environment (diabelstarr.click) ----------
+[env.lab]
+routes = [
+  { pattern = "diabelstarr.click/*", zone_name = "diabelstarr.click" },
+  { pattern = "api.diabelstarr.click/*", zone_name = "diabelstarr.click" },
+  { pattern = "admin.diabelstarr.click/*", zone_name = "diabelstarr.click" }
+]
+
+[[env.lab.kv_namespaces]]
+binding = "TRAP_LOGS"
+id = "d2445f08ebdc498ca2b8e498928f31fe"
+
+[env.lab.vars]
+TRAP_MODE = "detect"
+DEFENSE_MODE = "alert"
+ALERT_WEBHOOK_TYPE = "slack"
+
+# ---------- Production environment (ssi.com.vn) ----------
+[env.production]
+# account_id = ""  # SSI CF account
+routes = [
+  { pattern = "elearning.ssi.com.vn/*", zone_name = "ssi.com.vn" }
+]
+
+[[env.production.kv_namespaces]]
+binding = "TRAP_LOGS"
+id = ""  # create: wrangler kv namespace create TRAP_LOGS --env production
+
+[env.production.vars]
+TRAP_MODE = "detect"
+DEFENSE_MODE = "alert"
+ALERT_WEBHOOK_TYPE = "slack"
+
+# Secrets (set via `wrangler secret put <NAME> --env <env>`):
+#   SPLUNK_HEC_URL     - e.g. https://splunk.example.com:8088/services/collector/event
+#   SPLUNK_HEC_TOKEN   - HEC auth token
+#   ALERT_WEBHOOK_URL  - Slack/Discord/generic webhook URL
+#   INGEST_TOKEN       - Bearer token for POST /webhook/ingest (required; unset = 401)
+#   DASHBOARD_TOKEN    - Bearer token for GET /api/alerts (required; unset = 401)
+#   VPS_PROXY_URL      - Hackback VPS base URL for /simple/* proxy
+#   VPS_PROXY_TOKEN    - Shared secret for Worker→VPS auth
