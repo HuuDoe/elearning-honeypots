@@ -153,8 +153,6 @@ const ERR_FORBIDDEN = "Không có quyền truy cập";
 const CONFIDENCE_SCORES: Record<Confidence, number> = { low: 1, medium: 2, high: 3, critical: 5 };
 
 const DEFENSE_TTL = 3600; // 1 hour
-const LOG_TTL = 86400 * 7; // 7 days
-const TRAP_TTL = 86400 * 30; // 30 days
 const ALERT_TTL = 86400 * 7; // 7 days
 const TARPIT_MS = 3000;
 const ALERT_THROTTLE_MS = 10 * 60 * 1000; // one external alert per IP per 10 minutes
@@ -1713,17 +1711,10 @@ function forwardSplunk(env: Env, event: unknown, sourcetype: string, ts: string)
 }
 
 async function logRequest(
-  env: Env, info: RequestInfo, status: number, planted: boolean, trapId?: string, blocked?: boolean,
+  _env: Env, info: RequestInfo, status: number, planted: boolean, trapId?: string, blocked?: boolean,
 ): Promise<void> {
   const rec = { ...info, status, planted_key_used: planted, trap_id: trapId, blocked: blocked === true };
   console.log(JSON.stringify({ _stream: "request", ...rec }));
-  try {
-    await env.TRAP_LOGS.put(`log:${info.ts}:${info.ip}:${encodeURIComponent(info.path.slice(0, 200))}`, JSON.stringify(rec), {
-      expirationTtl: LOG_TTL,
-    });
-  } catch (e) {
-    console.error("KV log put failed:", e instanceof Error ? e.message : "error");
-  }
 }
 
 // ============================================================================
@@ -2063,10 +2054,6 @@ function sendAlert(
 ): Promise<unknown> {
   const tasks: Promise<unknown>[] = [];
 
-  // Keep a local copy for confirmation/dedup even when the external receiver is configured.
-  const rec = normalizeAlert(buildAlertPayload("generic", ip, trap, action, s, extra), s.last_seen);
-  if (rec) tasks.push(storeAlert(env, rec));
-
   if (env.ALERT_WEBHOOK_URL) {
     const payload = buildAlertPayload(env.ALERT_WEBHOOK_TYPE ?? "slack", ip, trap, action, s, extra);
     const headers: Record<string, string> = { "Content-Type": "application/json" };
@@ -2129,8 +2116,6 @@ async function recordTrapHit(
 
   console.log(JSON.stringify({ _stream: "trap", ...hit }));
   const tasks: Promise<unknown>[] = [
-    env.TRAP_LOGS.put(`trap:${info.ts}:${info.ip}:${trap.id}`, JSON.stringify(hit), { expirationTtl: TRAP_TTL })
-      .catch((e: unknown) => console.error("KV trap put failed:", e instanceof Error ? e.message : "error")),
     forwardSplunk(env, hit, "artexpot:trap", info.ts),
   ];
   if (action !== "log" && shouldNotify) {
