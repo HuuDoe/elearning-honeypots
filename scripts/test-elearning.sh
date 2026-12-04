@@ -40,19 +40,20 @@ fail() {
 headers="$TMPDIR/headers"
 body="$TMPDIR/body"
 
-# Alert dedup/throttle: two critical hits in quick succession produce one webhook.
+# Every trap hit sends a webhook (throttling is VPS-side).
+sleep 2
 : > "$WEBHOOK_LOG"
 curl -sS "$BASE/appsettings.json" -o /dev/null
 sleep 1
 curl -sS "$BASE/appsettings.json" -o /dev/null
 sleep 2
 count=$(wc -l < "$WEBHOOK_LOG" | tr -d ' ')
-[[ "$count" == 1 ]] || fail "expected 1 throttled webhook, got $count"
+[[ "$count" == 2 ]] || fail "expected 2 webhooks (1 per hit), got $count"
 node - "$WEBHOOK_LOG" <<'NODE'
 const fs = require("fs");
 const file = process.argv[2];
 const lines = fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
-if (lines.length !== 1) throw new Error(`expected 1 webhook line, got ${lines.length}`);
+if (lines.length !== 2) throw new Error(`expected 2 webhook lines, got ${lines.length}`);
 if (lines[0].authorization !== "Bearer test-webhook-token") throw new Error("webhook missing bearer token");
 const payload = JSON.parse(lines[0].body);
 if (payload.trap_id !== "EL-appsettings") throw new Error(`unexpected trap id: ${payload.trap_id}`);

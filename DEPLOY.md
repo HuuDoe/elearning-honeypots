@@ -222,7 +222,7 @@ The harness verifies, among other things:
 - `/dashboard` is not exposed on the eLearning host;
 - `/simple` serves the local Phase 1 package-index lure;
 - double-encoded `/%252eenv` does not match `/.env`;
-- repeated critical hits produce one throttled webhook with bearer auth.
+- every trap hit sends a webhook with bearer auth (throttling is VPS-side).
 
 ### 9.2 Validate route syntax without deploying
 
