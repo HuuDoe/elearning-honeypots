@@ -30,7 +30,6 @@ ALERT_WEBHOOK_TYPE = "generic"
 # Worker for similarly-prefixed sibling paths, which then pass through if not traps.
 routes = [
   { pattern = "elearning.ssi.com.vn/.env*", zone_name = "ssi.com.vn" },
-  { pattern = "elearning.ssi.com.vn/main.*", zone_name = "ssi.com.vn" },
   { pattern = "elearning.ssi.com.vn/.git/*", zone_name = "ssi.com.vn" },
   { pattern = "elearning.ssi.com.vn/appsettings.json*", zone_name = "ssi.com.vn" },
   { pattern = "elearning.ssi.com.vn/appsettings.development.json*", zone_name = "ssi.com.vn" },

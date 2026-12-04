@@ -106,15 +106,15 @@ Cloudflare route matching considers the entire URL, including the query string. 
 
 This catches query-string variants, but can also invoke the Worker for similarly-prefixed sibling paths. If a sibling is not a trap match, the Worker passes it through to origin. This tradeoff is intentional for high-value honeypot paths and should be reviewed against the real production path inventory.
 
-### Sourcemap tradeoff
+### Sourcemap trap (EL-sourcemap) — removed
 
-`main.*` is enabled because fake sourcemaps are useful high-signal lures. Cloudflare cannot express “hashed `.js.map` only”: the same route necessarily also matches real bundles such as `/main.<hash>.js`. Those real `.js` requests do not match the sourcemap trap matcher and are passed through to origin. The residual risk is not content modification; it is that one real static asset class depends on Worker availability and incurs an additional Worker invocation. If the CF owner considers that unacceptable, remove the `main.*` route and the rest of the deployment still works.
+The `main.*` route was removed because Cloudflare cannot express “hashed `.js.map` only”: the route also matches the real main JS bundle (`/main.<hash>.js`), putting the Worker in front of a critical production asset. The sourcemap trap matcher still exists in code but is unreachable without the route. If a future CF route mechanism supports infix patterns, the route can be re-added.
 
 ## 5. Production route inventory
 
 The authoritative route list is in `wrangler.toml`. Current groups:
 
-- credential/config/source exposure: `/.env*`, `/.git/*`, `main.*`, appsettings files
+- credential/config/source exposure: `/.env*`, `/.git/*`, appsettings files
 - API/debug surface: `/swagger`, `/swagger/*`, `/swagger.json`, `/debug/*`, `/actuator`, `/actuator/*`
 - health/config probes: `/health`, `/healthz`
 - OnlyOffice callback probes: `/api/onlyoffice/*`
@@ -182,7 +182,7 @@ POST /webhook/ingest
 Authorization: Bearer <token>
 ```
 
-The existing service is bound to localhost on the VPS and is normally reached through an SSH tunnel. That is sufficient for local inspection, but it is not sufficient for production Cloudflare delivery: the Worker cannot use your workstation SSH tunnel. Before production, expose only this webhook endpoint through HTTPS using a reverse proxy, Cloudflare Tunnel, or equivalent controlled ingress.
+The VPS dashboard is exposed at `https://alerts.diabelstarr.click` via Cloudflare Tunnel (tunnel `artexpot-lab`). The CF Worker should use `https://alerts.diabelstarr.click/webhook/ingest` as its `ALERT_WEBHOOK_URL`.
 
 The Worker sends `ALERT_WEBHOOK_TYPE = "generic"` payloads with top-level fields such as `trap_id`, `confidence`, `action`, `ip`, `hits`, `score`, and `extra.path`. The VPS ingest/dashboard implementation must preserve or flatten those fields for display. If the current dashboard only stores unknown payloads under `raw`, update it before relying on it for SOC triage.
 
@@ -336,11 +336,15 @@ Because normal traffic is not expected to traverse the Worker, rollback should n
 
 These are intentionally not solved by this deployment wave:
 
-- `/robots.txt` and `/sitemap.xml`: not routed until the eLearning owner accepts the crawler/SEO impact;
+- `EL-sourcemap` / `main.*` route: removed because it puts the Worker in front of the real main JS bundle;
 - `block`/`tarpit`: not part of the initial operating model; SOC owns real blocking decisions;
 - office/scanner allowlist: required only before any future block mode;
 - Phase 2 VPS/hackback proxying: requires separate approval and a path-traversal fix before `VPS_PROXY_URL` is set;
 - production log retention/legal basis: DPO/compliance decision still required.
+
+Resolved since initial review:
+
+- `/robots.txt` and `/sitemap.xml`: now routed. Real prod returns SPA fallback for both (confirmed 2026-12-04), so the trap versions do not collide with real content.
 
 ## 12. Current repository visibility note
 
