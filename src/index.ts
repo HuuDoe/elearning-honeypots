@@ -2055,7 +2055,9 @@ async function recordTrapHit(
   const tasks: Promise<unknown>[] = [
     forwardSplunk(env, hit, "artexpot:trap", info.ts),
     sendAlert(env, info.ip, trap, action, state, {
-      method: info.method, path: info.path, ua: info.ua, asn: info.asn, country: info.country, ja3: info.ja3,
+      method: info.method, path: info.path, query: info.query, ua: info.ua,
+      asn: info.asn, country: info.country, ja3: info.ja3,
+      planted_key_used: planted, body_preview: bodyPreview,
     }, info.host),
   ];
   await Promise.all(tasks.map(safely));
