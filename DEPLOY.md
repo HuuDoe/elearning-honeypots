@@ -230,25 +230,15 @@ The harness verifies, among other things:
 npx wrangler deploy --dry-run --config wrangler.toml --env production
 ```
 
-This validates build/upload shape and route syntax using the placeholder namespace id. It does not prove the account/KV values are correct or that the namespace exists.
+This validates build/upload shape and route syntax. No KV namespace is needed — the production path is fully stateless.
 
-### 9.3 Fill account and namespace values
+### 9.3 Fill account id
 
 Edit `wrangler.toml`:
 
 ```toml
 [env.production]
 account_id = "<ssi-cloudflare-account-id>"
-
-[[env.production.kv_namespaces]]
-binding = "TRAP_LOGS"
-id = "<production-kv-namespace-id>"
-```
-
-Create the namespace if needed:
-
-```bash
-npx wrangler kv namespace create TRAP_LOGS --env production
 ```
 
 ### 9.4 Configure secrets

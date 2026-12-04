@@ -29,7 +29,7 @@ import { EL_TRAPS, HACKBACK_PROXY_PATHS, handleElearningTrap, findElearningTrap 
 // ============================================================================
 
 export interface Env {
-  TRAP_LOGS: KVNamespace;
+  TRAP_LOGS?: KVNamespace;
   SPLUNK_HEC_URL?: string;
   SPLUNK_HEC_TOKEN?: string;
   ALERT_WEBHOOK_URL?: string;
@@ -1725,7 +1725,7 @@ function parseDefenseMode(v: string | undefined): DefenseMode {
 
 async function getDefense(env: Env, ip: string): Promise<DefenseState | null> {
   try {
-    return await env.TRAP_LOGS.get<DefenseState>(`defense:${ip}`, "json");
+    return await env.TRAP_LOGS?.get<DefenseState>(`defense:${ip}`, "json") ?? null;
   } catch {
     return null;
   }
@@ -1895,7 +1895,7 @@ async function storeAlert(env: Env, rec: AlertRecord): Promise<void> {
   console.log(JSON.stringify({ _stream: "alert", ...rec }));
   const metadata = value.length <= KV_METADATA_MAX ? rec : undefined;
   try {
-    await env.TRAP_LOGS.put(`${ALERT_KEY_PREFIX}${rec.ts}:${rec.ip}:${rec.trap_id}`, value, {
+    await env.TRAP_LOGS?.put(`${ALERT_KEY_PREFIX}${rec.ts}:${rec.ip}:${rec.trap_id}`, value, {
       expirationTtl: ALERT_TTL, metadata,
     });
   } catch (e) {
@@ -1960,6 +1960,7 @@ async function handleAlertsApi(req: Request, env: Env, url: URL): Promise<Respon
   const keys: { name: string; metadata?: unknown }[] = [];
   let cursor: string | undefined;
   do {
+    if (!env.TRAP_LOGS) return Response.json({ alerts: [], total: 0 });
     const page = await env.TRAP_LOGS.list({ prefix: ALERT_KEY_PREFIX, cursor, limit: 1000 });
     for (const k of page.keys) {
       const kts = k.name.slice(ALERT_KEY_PREFIX.length, ALERT_KEY_PREFIX.length + ALERT_TS_LEN);
@@ -1972,7 +1973,7 @@ async function handleAlertsApi(req: Request, env: Env, url: URL): Promise<Respon
   const alerts = (await Promise.all(newest.map(async (k) => {
     if (isObj(k.metadata)) return k.metadata as unknown as AlertRecord;
     try {
-      return await env.TRAP_LOGS.get<AlertRecord>(k.name, "json");
+      return await env.TRAP_LOGS!.get<AlertRecord>(k.name, "json");
     } catch {
       return null; // expired or unreadable: skip
     }

@@ -16,8 +16,8 @@ ALERT_WEBHOOK_TYPE = "generic"
 # ---------- Production environment (ssi.com.vn) ----------
 # Required before deploy:
 #   1. uncomment/set account_id for the SSI Cloudflare account
-#   2. create the production KV namespace and paste its real id below
-#   3. set ALERT_WEBHOOK_URL and ALERT_WEBHOOK_TOKEN as secrets
+#   2. set ALERT_WEBHOOK_URL and ALERT_WEBHOOK_TOKEN as secrets
+# No KV namespace needed — production path is fully stateless.
 [env.production]
 # account_id = ""  # SSI CF account
 
@@ -66,10 +66,6 @@ routes = [
 ]
 
 # /dashboard, /api/alerts, /webhook/ingest: production dashboard/ingest lives on the separate VPS, not on this hostname.
-
-[[env.production.kv_namespaces]]
-binding = "TRAP_LOGS"
-id = "00000000000000000000000000000000"  # PLACEHOLDER — replace with real production namespace id before deploy
 
 [env.production.vars]
 TRAP_MODE = "detect"
